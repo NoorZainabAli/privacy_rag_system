@@ -1,0 +1,159 @@
+"""
+query_processing/spell_corrector.py
+-------------------------------------
+Spell correction module using SymSpell.
+
+SymSpell uses the symmetric delete spelling correction algorithm,
+which is orders of magnitude faster than other edit-distance algorithms
+because it pre-generates delete variants of dictionary words.
+"""
+
+import os
+import re
+from symspellpy import SymSpell, Verbosity
+
+
+class SpellCorrector:
+    """
+    Corrects spelling errors in user queries using SymSpell.
+    
+    SymSpell works by:
+    1. Pre-building a dictionary of word + all delete variants
+    2. For an input word, generating its delete variants
+    3. Matching against the pre-built dictionary (O(1) lookup)
+    
+    This gives corrections in microseconds vs milliseconds for BK-tree approaches.
+    """
+
+    def __init__(self, max_edit_distance: int = 2):
+        """
+        Initialize SymSpell with a frequency dictionary.
+        
+        Args:
+            max_edit_distance: Maximum edit distance to consider for corrections.
+                               2 is the standard value (catches most real typos).
+        """
+        self.sym_spell = SymSpell(max_dictionary_edit_distance=max_edit_distance, prefix_length=7)
+        self._load_dictionary()
+
+    def _load_dictionary(self):
+        """
+        Load the SymSpell frequency dictionary.
+        
+        SymSpellPy ships with a bundled dictionary. We use it directly
+        from the package installation path.
+        """
+        import symspellpy
+        package_dir = os.path.dirname(symspellpy.__file__)
+        dict_path = os.path.join(package_dir, "frequency_dictionary_en_82_765.txt")
+
+        if os.path.exists(dict_path):
+            # Load standard English frequency dictionary
+            # term_index=0: the word column, count_index=1: the frequency column
+            self.sym_spell.load_dictionary(dict_path, term_index=0, count_index=1)
+        else:
+            # Fallback: create a minimal dictionary from common AI/ML terms
+            # This handles domain-specific vocabulary SymSpell might not know
+            self._load_fallback_dictionary()
+
+        # Add domain-specific technical terms so they aren't "corrected" incorrectly
+        self._add_domain_terms()
+
+    def _load_fallback_dictionary(self):
+        """Fallback if the bundled dictionary isn't found."""
+        # Add common English words manually as a minimal dictionary
+        common_words = [
+            "the", "is", "are", "what", "how", "does", "work", "with",
+            "and", "for", "privacy", "learning", "model", "data", "system",
+            "federated", "retrieval", "generation", "embedding", "vector",
+        ]
+        for word in common_words:
+            self.sym_spell.create_dictionary_entry(word, 1000)
+
+    def _add_domain_terms(self):
+        """
+        Add technical AI/ML terms to the dictionary so SymSpell
+        doesn't try to 'correct' legitimate technical vocabulary.
+        """
+        domain_terms = [
+            # ML/AI terms
+            "federated", "homomorphic", "encryption", "retrieval", "augmented",
+            "embedding", "transformer", "tokenizer", "embeddings", "llm",
+            "llms", "rag", "faiss", "chromadb", "reranking", "reranker",
+            "finetuning", "lora", "peft", "bm25", "gradients", "aggregation",
+            # Privacy terms  
+            "differential", "privacy", "ckks", "openfhe", "cryptographic",
+            "ciphertext", "plaintext", "decryption", "multiparty",
+            # Framework names
+            "llamaindex", "symspell", "sentencetransformers", "pytorch",
+            "tensorflow", "huggingface", "ollama", "mistral", "llama",
+        ]
+        for term in domain_terms:
+            # Add with high frequency so they are preferred over corrections
+            self.sym_spell.create_dictionary_entry(term, 100000)
+
+    def correct(self, query: str) -> str:
+        """
+        Correct spelling in a query, preserving structure and technical terms.
+        
+        Strategy:
+        - Split into words, correct each word independently
+        - Skip short words (≤2 chars) and numbers to avoid over-correction
+        - Only apply correction if confidence is high (not suggesting a very different word)
+        
+        Args:
+            query: The raw user query string.
+            
+        Returns:
+            The spell-corrected query string.
+        """
+        if not query or not query.strip():
+            return query
+
+        words = query.split()
+        corrected_words = []
+
+        for word in words:
+            # Extract any leading/trailing punctuation
+            leading = re.match(r'^([^a-zA-Z]*)', word).group(1)
+            trailing = re.match(r'.*?([^a-zA-Z]*)$', word).group(1)
+            core_word = word[len(leading):len(word) - len(trailing) if trailing else len(word)]
+
+            if not core_word:
+                corrected_words.append(word)
+                continue
+
+            # Skip very short words, numbers, and ALL-CAPS abbreviations
+            if len(core_word) <= 2 or core_word.isdigit() or core_word.isupper():
+                corrected_words.append(word)
+                continue
+
+            # Get suggestions (Verbosity.CLOSEST = only the best match)
+            suggestions = self.sym_spell.lookup(
+                core_word.lower(),
+                Verbosity.CLOSEST,
+                max_edit_distance=2,
+                include_unknown=True  # Return original if no match found
+            )
+
+            if suggestions:
+                corrected = suggestions[0].term
+                # Preserve original capitalization pattern
+                corrected = self._match_case(core_word, corrected)
+                corrected_words.append(leading + corrected + trailing)
+            else:
+                corrected_words.append(word)
+
+        return " ".join(corrected_words)
+
+    def _match_case(self, original: str, corrected: str) -> str:
+        """
+        Apply the capitalization pattern of the original word to the corrected word.
+        
+        Examples:
+            "Fedrated" -> "Federated" (capitalize first letter)
+            "LERNING"  -> "LEARNING"  (all caps - handled earlier, kept)
+        """
+        if original[0].isupper():
+            return corrected.capitalize()
+        return corrected

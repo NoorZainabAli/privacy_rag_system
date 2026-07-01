@@ -1,0 +1,265 @@
+"""
+rag/rag_pipeline.py
+--------------------
+RAG generation pipeline using Ollama (local, free LLM).
+
+PIPELINE FLOW:
+1. Take the top-k reranked documents as context
+2. Format them into a structured prompt
+3. Send to local Ollama LLM (Llama 3.2)
+4. Return the generated answer
+
+OLLAMA:
+Ollama is a free, local LLM runner. Install from ollama.com, then
+run `ollama pull llama3.2` (or `ollama pull llama3.2:1b` for faster).
+Ollama serves the model via a local REST API at localhost:11434.
+
+FALLBACK:
+If Ollama is not installed or times out, extractive summarization
+selects the most relevant sentences from the retrieved documents.
+"""
+
+import requests
+import json
+from typing import List, Optional
+
+# LlamaIndex imports — only used for settings, not for generation
+try:
+    from llama_index.core import Settings
+    from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+    LLAMAINDEX_AVAILABLE = True
+except ImportError:
+    LLAMAINDEX_AVAILABLE = False
+
+
+# Short, focused system prompt — shorter = faster Ollama response
+RAG_SYSTEM_PROMPT = """You are a knowledgeable AI assistant specializing in biomedical research and COVID-19.
+
+Answer the user's question based ONLY on the provided context documents.
+Be factual, precise, and concise.
+Keep your answer to 2-3 short paragraphs maximum.
+"""
+
+
+class RAGPipeline:
+    """
+    RAG generation pipeline that combines retrieved documents with LLM generation.
+
+    Supports two modes:
+    1. Direct Ollama: Fast, direct API call without LlamaIndex overhead
+    2. Extractive fallback: Sentence-level extraction when Ollama unavailable
+    """
+
+    def __init__(
+        self,
+        model: str = "llama3.2",
+        ollama_url: str = "http://localhost:11434",
+        request_timeout: float = 350.0,
+    ):
+        """
+        Initialize the RAG pipeline.
+
+        Args:
+            model: Ollama model name to use for generation.
+            ollama_url: URL of the local Ollama API server.
+            request_timeout: Timeout for Ollama API requests in seconds.
+        """
+        self.model = model
+        self.ollama_url = ollama_url
+        self.request_timeout = request_timeout
+        self.ollama_available = self._check_ollama()
+
+        if self.ollama_available:
+            print(f"[RAG] Ollama ready — model: {self.model}")
+        else:
+            print("[RAG] Ollama not found — using extractive fallback")
+
+    def _check_ollama(self) -> bool:
+        """Verify Ollama is running and the model is available."""
+        try:
+            resp = requests.get(f"{self.ollama_url}/api/tags", timeout=3)
+            if resp.status_code == 200:
+                models = resp.json().get("models", [])
+                model_names = [m.get("name", "").split(":")[0] for m in models]
+
+                if self.model.split(":")[0] in model_names:
+                    return True
+                # Try fallback models in order of preference
+                for fallback in ["llama3.2", "mistral", "llama3", "phi3", "gemma", "tinyllama"]:
+                    if fallback in model_names:
+                        self.model = fallback
+                        return True
+                # Use whatever is available
+                if model_names:
+                    self.model = model_names[0]
+                    return True
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            pass
+        return False
+
+    def generate(
+        self,
+        query: str,
+        retrieved_docs: List[dict],
+        stream: bool = False,
+    ) -> str:
+        """
+        Generate an answer using the retrieved documents as context.
+
+        Goes directly to Ollama — skips LlamaIndex overhead for speed.
+
+        Args:
+            query: The user's original query.
+            retrieved_docs: Reranked documents with content and metadata.
+            stream: Whether to stream output token by token to stdout.
+
+        Returns:
+            The complete generated answer string.
+        """
+        if not retrieved_docs:
+            return "No relevant documents found. Please try a different query."
+
+        if self.ollama_available:
+            return self._generate_with_ollama_direct(query, retrieved_docs, stream)
+        else:
+            return self._extractive_fallback(query, retrieved_docs)
+
+    def _generate_with_ollama_direct(
+        self, query: str, retrieved_docs: List[dict], stream: bool
+    ) -> str:
+        """
+        Call Ollama directly for generation — fastest path, no LlamaIndex overhead.
+
+        Formats retrieved documents as context and sends a single prompt to Ollama.
+        """
+        # Build context from retrieved documents
+        context_parts = []
+        for i, doc in enumerate(retrieved_docs, 1):
+            metadata = doc.get("metadata", {})
+            title = metadata.get("title", f"Document {i}")
+            # Truncate content to keep prompt short and fast
+            content = doc.get("content", "")[:400]
+            context_parts.append(f"[{i}] {title}\n{content}")
+
+        context = "\n\n".join(context_parts)
+
+        prompt = f"""{RAG_SYSTEM_PROMPT}
+
+CONTEXT:
+{context}
+
+QUESTION: {query}
+
+ANSWER:"""
+
+        if stream:
+            return self._stream_ollama(prompt)
+        else:
+            return self._call_ollama(prompt)
+
+    def _stream_ollama(self, prompt: str) -> str:
+        """Stream a response from Ollama token by token."""
+        full_response = ""
+        try:
+            response = requests.post(
+                f"{self.ollama_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "stream": True,
+                    "options": {
+                        "temperature": 0.3,
+                        "num_predict": 200,   # short answer = faster
+                        "num_ctx": 2048,       # limit context window
+                    },
+                },
+                stream=True,
+                timeout=self.request_timeout,
+            )
+
+            for line in response.iter_lines():
+                if line:
+                    chunk = json.loads(line.decode("utf-8"))
+                    token = chunk.get("response", "")
+                    print(token, end="", flush=True)
+                    full_response += token
+                    if chunk.get("done", False):
+                        break
+
+            print()
+            return full_response
+
+        except Exception as e:
+            return self._extractive_fallback_simple(str(e))
+
+    def _call_ollama(self, prompt: str) -> str:
+        """Call Ollama without streaming — single request, single response."""
+        try:
+            response = requests.post(
+                f"{self.ollama_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": {
+                        "temperature": 0.3,
+                        "num_predict": 200,   # short answer = faster
+                        "num_ctx": 2048,       # limit context window
+                    },
+                },
+                timeout=self.request_timeout,
+            )
+            return response.json().get("response", "").strip()
+        except Exception as e:
+            return self._extractive_fallback_simple(str(e))
+
+    def _extractive_fallback_simple(self, error: str = "") -> str:
+        """Simple error fallback message."""
+        return f"[Generation timed out — try 'ollama pull llama3.2:1b' for a faster model]"
+
+    def _extractive_fallback(self, query: str, retrieved_docs: List[dict]) -> str:
+        """
+        Extractive summarization fallback when Ollama is unavailable.
+
+        Selects the most relevant sentences from retrieved documents
+        based on keyword overlap with the query.
+        """
+        query_words = set(query.lower().split())
+        stopwords = {
+            "the", "is", "are", "what", "how", "does", "a", "an",
+            "and", "or", "in", "of", "to", "for", "with", "on", "at"
+        }
+        query_words -= stopwords
+
+        all_sentences = []
+        for doc in retrieved_docs[:3]:
+            metadata = doc.get("metadata", {})
+            title = metadata.get("title", "Document")
+            sentences = [
+                s.strip() for s in doc["content"].split(". ")
+                if len(s.strip()) > 30
+            ]
+            for sent in sentences:
+                sent_words = set(sent.lower().split())
+                overlap = len(query_words & sent_words)
+                all_sentences.append((overlap, title, sent))
+
+        all_sentences.sort(key=lambda x: x[0], reverse=True)
+        top_sentences = all_sentences[:4]
+
+        if not top_sentences:
+            return retrieved_docs[0]["content"][:500] + "..." if retrieved_docs else "No answer found."
+
+        answer_parts = ["Based on the retrieved documents:\n"]
+        seen_titles = set()
+        for score, title, sent in top_sentences:
+            if title not in seen_titles:
+                answer_parts.append(f"\nFrom '{title}':")
+                seen_titles.add(title)
+            answer_parts.append(f"  {sent}.")
+
+        answer_parts.append(
+            "\n\n[Extractive summary — run 'ollama pull llama3.2:1b' for faster LLM generation]"
+        )
+
+        return "\n".join(answer_parts)

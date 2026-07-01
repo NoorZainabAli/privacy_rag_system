@@ -1,0 +1,344 @@
+"""
+data/documents.py
+------------------
+Loads TREC-COVID dataset with full metadata and relevance labels.
+
+TREC-COVID contains:
+  - 171,000 COVID-19 research papers
+  - Real publication dates (2020-2021)
+  - Journal names, authors, URLs
+  - 50 expert queries
+  - Graded relevance labels (0=not relevant, 1=partial, 2=highly relevant)
+  - Enables: NDCG@10, Recall@k, Precision@k, MRR, MAP evaluation
+
+Install: pip install ir_datasets
+"""
+
+import os
+import json
+import re
+
+
+# ─── CATEGORY AUTO-DETECTION ─────────────────────────────────────────────────
+# Maps keywords found in title/abstract to medical subcategories
+
+CATEGORY_RULES = [
+    ("Epidemiology",     ["epidemiology", "transmission", "spread", "outbreak",
+                          "incidence", "prevalence", "mortality", "case fatality",
+                          "reproduction number", "r0", "attack rate"]),
+    ("Treatment",        ["treatment", "therapy", "drug", "clinical trial",
+                          "remdesivir", "dexamethasone", "hydroxychloroquine",
+                          "antiviral", "antibiotic", "vaccine efficacy",
+                          "randomized controlled", "placebo"]),
+    ("Virology",         ["virus", "viral", "sars-cov", "coronavirus", "spike protein",
+                          "rna", "genome", "mutation", "variant", "strain",
+                          "replication", "receptor binding", "ace2"]),
+    ("Immunology",       ["immune", "antibody", "immunity", "t cell", "b cell",
+                          "cytokine", "inflammation", "lymphocyte", "interferon",
+                          "innate immunity", "adaptive immunity", "neutralizing"]),
+    ("Clinical",         ["patient", "hospital", "icu", "intensive care", "ventilator",
+                          "symptom", "diagnosis", "prognosis", "comorbidity",
+                          "severity", "pneumonia", "respiratory", "ct scan"]),
+    ("Public Health",    ["public health", "lockdown", "quarantine", "social distancing",
+                          "mask", "ppe", "contact tracing", "surveillance",
+                          "policy", "intervention", "non-pharmaceutical"]),
+    ("Mental Health",    ["mental health", "anxiety", "depression", "psychological",
+                          "stress", "wellbeing", "psychiatric", "ptsd"]),
+    ("Vaccine",          ["vaccine", "vaccination", "immunization", "mrna",
+                          "pfizer", "moderna", "astrazeneca", "booster",
+                          "herd immunity", "seroprevalence"]),
+    ("Genomics",         ["genomic", "sequencing", "phylogenetic", "evolution",
+                          "genetic", "bioinformatics", "proteomics"]),
+    ("General COVID",    []),  # fallback
+]
+
+CATEGORY_COLORS = {
+    "Epidemiology":   "#2563eb",
+    "Treatment":      "#dc2626",
+    "Virology":       "#7c3aed",
+    "Immunology":     "#059669",
+    "Clinical":       "#d97706",
+    "Public Health":  "#0891b2",
+    "Mental Health":  "#be185d",
+    "Vaccine":        "#16a34a",
+    "Genomics":       "#0369a1",
+    "General COVID":  "#6b7280",
+}
+
+
+def guess_category(title: str, abstract: str) -> str:
+    """Auto-assign medical subcategory from title + abstract."""
+    combined = (title + " " + title + " " + abstract[:400]).lower()
+    for category, keywords in CATEGORY_RULES:
+        if not keywords:
+            return category
+        if any(kw in combined for kw in keywords):
+            return category
+    return "General COVID"
+
+
+def clean_text(text: str, max_chars: int = 1500) -> str:
+    """Clean text and limit length."""
+    if not text:
+        return ""
+    text = re.sub(r'\s+', ' ', text).strip()
+    if len(text) > max_chars:
+        cut = text[:max_chars]
+        last_period = cut.rfind('.')
+        if last_period > max_chars * 0.7:
+            cut = cut[:last_period + 1]
+        text = cut
+    return text
+
+
+def load_documents(max_docs: int = 1000) -> list:
+    """
+    Load TREC-COVID documents using ir_datasets.
+
+    ir_datasets handles downloading automatically — no manual setup.
+    Downloads ~500MB of COVID research papers on first run,
+    then caches locally.
+
+    Args:
+        max_docs: Maximum documents to load (default 1000)
+                  Full dataset has 171,332 papers
+
+    Returns:
+        List of document dicts with rich metadata
+    """
+    cache_path = f"data/trec_covid_cache_{max_docs}.json"
+
+    # ── Load from cache if available ─────────────────────────────────────
+    if os.path.exists(cache_path):
+        print(f"[TREC-COVID] Loading from cache ({max_docs} docs)...")
+        with open(cache_path, "r", encoding="utf-8") as f:
+            docs = json.load(f)
+        print(f"[TREC-COVID] {len(docs)} documents loaded from cache ✓")
+        return docs
+
+    # ── Download via ir_datasets ──────────────────────────────────────────
+    try:
+        import ir_datasets
+
+        print(f"[TREC-COVID] Loading dataset via ir_datasets...")
+        print("[TREC-COVID] First run downloads ~500MB — please wait...")
+
+        # Load TREC-COVID round 5 (final round, most complete labels)
+        dataset = ir_datasets.load("beir/trec-covid")
+
+        documents = []
+        category_counts = {}
+        skipped = 0
+
+        print("[TREC-COVID] Processing documents...")
+
+        for doc in dataset.docs_iter():
+            if len(documents) >= max_docs:
+                break
+
+            # Extract fields — ir_datasets provides structured access
+            doc_id    = str(doc.doc_id)
+            title     = (getattr(doc, "title", "") or "").strip()
+            abstract  = (getattr(doc, "text", "")  or "").strip()
+
+            # Skip documents with no useful content
+            if not title and not abstract:
+                skipped += 1
+                continue
+
+            # Use title as fallback if no abstract
+            content = title
+            if abstract:
+                content = title + ". " + abstract if title else abstract
+
+            # Auto-detect medical subcategory
+            category = guess_category(title, abstract)
+            category_counts[category] = category_counts.get(category, 0) + 1
+
+            # Extract metadata fields
+            publish_time = getattr(doc, "date", "") or ""
+            if not publish_time:
+                publish_time = "2020-01-01"  # default for missing dates
+
+            journal  = getattr(doc, "source_x", "") or \
+                       getattr(doc, "journal", "") or "COVID Research"
+            authors  = getattr(doc, "authors", "") or ""
+            url      = getattr(doc, "url", "") or \
+                       f"https://cord-19.apps.allenai.org/paper/{doc_id}"
+
+            documents.append({
+                "id":       doc_id,
+                "title":    title or f"COVID Paper {doc_id}",
+                "category": category,
+                "date":     publish_time[:10],  # keep YYYY-MM-DD format
+                "content":  clean_text(content, max_chars=1500),
+                "color":    CATEGORY_COLORS.get(category, "#6b7280"),
+                "url":      url,
+                "journal":  journal,
+                "authors":  authors[:200] if authors else "",
+                "word_count": len(content.split()),
+            })
+
+        # ── Print stats ───────────────────────────────────────────────────
+        print(f"\n[TREC-COVID] ✓ Loaded {len(documents)} documents "
+              f"(skipped {skipped} empty)")
+        print("[TREC-COVID] Category breakdown:")
+        for cat, count in sorted(category_counts.items(), key=lambda x: -x[1]):
+            bar = "▓" * max(1, count // max(1, len(documents) // 30))
+            print(f"  {cat:<20} {count:>4}  {bar}")
+
+        # ── Cache to disk ─────────────────────────────────────────────────
+        os.makedirs("data", exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(documents, f, ensure_ascii=False, indent=2)
+        print(f"\n[TREC-COVID] Cached to {cache_path} — next run loads instantly ✓")
+
+        return documents
+
+    except ImportError:
+        print("[TREC-COVID] ERROR: ir_datasets not installed")
+        print("  Fix: pip install ir_datasets")
+        return _dummy_documents()
+
+    except Exception as e:
+        print(f"[TREC-COVID] ERROR: {e}")
+        print("[TREC-COVID] Falling back to dummy data")
+        return _dummy_documents()
+
+
+def load_queries_and_labels() -> tuple:
+    """
+    Load the 50 TREC-COVID queries and relevance labels.
+    Used for evaluation (NDCG, Recall, Precision etc.)
+
+    Returns:
+        queries: dict {query_id: query_text}
+        labels:  dict {query_id: {doc_id: relevance_score}}
+                 relevance_score: 0=not relevant, 1=partial, 2=highly relevant
+    """
+    try:
+        import ir_datasets
+
+        dataset = ir_datasets.load("beir/trec-covid")
+        queries = {}
+        labels  = {}
+
+        # Load queries
+        for query in dataset.queries_iter():
+            queries[str(query.query_id)] = query.text
+
+        # Load relevance labels (qrels)
+        for qrel in dataset.qrels_iter():
+            qid = str(qrel.query_id)
+            did = str(qrel.doc_id)
+            rel = int(qrel.relevance)
+            if qid not in labels:
+                labels[qid] = {}
+            labels[qid][did] = rel
+
+        print(f"[TREC-COVID] Loaded {len(queries)} queries, "
+              f"{sum(len(v) for v in labels.values())} relevance labels ✓")
+
+        return queries, labels
+
+    except Exception as e:
+        print(f"[TREC-COVID] Could not load queries/labels: {e}")
+        return {}, {}
+
+
+def _dummy_documents() -> list:
+    """Fallback dummy data when TREC-COVID is unavailable."""
+    return [
+        {
+            "id": "dummy_001",
+            "title": "COVID-19 Transmission Dynamics",
+            "category": "Epidemiology",
+            "date": "2020-03-15",
+            "content": "COVID-19 spreads primarily through respiratory droplets. "
+                       "The basic reproduction number R0 is estimated between 2 and 3.",
+            "color": CATEGORY_COLORS["Epidemiology"],
+            "url": "", "journal": "Nature Medicine",
+            "authors": "Smith et al.", "word_count": 28,
+        },
+        {
+            "id": "dummy_002",
+            "title": "SARS-CoV-2 Spike Protein Structure",
+            "category": "Virology",
+            "date": "2020-04-10",
+            "content": "The SARS-CoV-2 spike protein binds to ACE2 receptors "
+                       "on human cells to facilitate viral entry and infection.",
+            "color": CATEGORY_COLORS["Virology"],
+            "url": "", "journal": "Cell",
+            "authors": "Zhang et al.", "word_count": 27,
+        },
+        {
+            "id": "dummy_003",
+            "title": "COVID-19 Treatment with Remdesivir",
+            "category": "Treatment",
+            "date": "2020-05-22",
+            "content": "Remdesivir showed promise as antiviral treatment "
+                       "in randomized controlled trials for COVID-19 patients.",
+            "color": CATEGORY_COLORS["Treatment"],
+            "url": "", "journal": "NEJM",
+            "authors": "Beigel et al.", "word_count": 24,
+        },
+        {
+            "id": "dummy_004",
+            "title": "mRNA Vaccine Development for COVID-19",
+            "category": "Vaccine",
+            "date": "2020-12-01",
+            "content": "mRNA vaccines developed by Pfizer-BioNTech and Moderna "
+                       "demonstrated over 90% efficacy in phase 3 clinical trials.",
+            "color": CATEGORY_COLORS["Vaccine"],
+            "url": "", "journal": "NEJM",
+            "authors": "Polack et al.", "word_count": 26,
+        },
+        {
+            "id": "dummy_005",
+            "title": "Mental Health Impact of COVID-19 Lockdowns",
+            "category": "Mental Health",
+            "date": "2020-06-15",
+            "content": "Lockdown measures during the COVID-19 pandemic significantly "
+                       "increased rates of anxiety and depression in the general population.",
+            "color": CATEGORY_COLORS["Mental Health"],
+            "url": "", "journal": "Lancet Psychiatry",
+            "authors": "Daly et al.", "word_count": 27,
+        },
+    ]
+
+
+# ─── SEED QUERIES ─────────────────────────────────────────────────────────────
+# COVID-19 focused seed queries matching TREC-COVID query topics
+
+SEED_QUERIES = [
+    "what is the origin of COVID-19",
+    "how does coronavirus spread between people",
+    "what are the symptoms of COVID-19",
+    "how effective are masks against COVID transmission",
+    "what treatments work for severe COVID-19",
+    "how do mRNA vaccines work against COVID",
+    "what is the mortality rate of COVID-19",
+    "how does SARS-CoV-2 infect human cells",
+    "what is the role of ACE2 receptor in COVID infection",
+    "how long does COVID immunity last after infection",
+    "what are the long term effects of COVID-19",
+    "how does COVID affect the immune system",
+    "what is the difference between COVID variants",
+    "how effective is remdesivir for COVID treatment",
+    "what is the impact of COVID on mental health",
+    "how does COVID spread in children",
+    "what is the incubation period of COVID-19",
+    "how does social distancing reduce COVID spread",
+    "what are COVID-19 risk factors for severe disease",
+    "how does contact tracing work for COVID",
+]
+
+
+# ─── LOAD ON IMPORT ───────────────────────────────────────────────────────────
+# Change max_docs to load more documents:
+#   1000  → fast testing, loads in ~1 min first run
+#   5000  → good demo, loads in ~3 min first run
+#   50000 → full research, loads in ~15 min first run
+#   171332 → complete dataset
+
+DOCUMENTS = load_documents(max_docs=1000)

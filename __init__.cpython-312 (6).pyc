@@ -1,0 +1,412 @@
+"""
+query_processing/hyde_expander.py
+-----------------------------------
+Query expansion using three methods in priority order:
+
+1. HyDE (Hypothetical Document Embeddings) via Ollama — best quality
+   Generates a fake answer document, embeds it, uses that for search
+
+2. WordNet + SentenceTransformers — automatic synonym expansion
+   WordNet: standard English synonyms (Princeton database, 155k words)
+   SentenceTransformers: finds similar terms from YOUR actual documents
+   Together they handle: AI↔Artificial Intelligence, DNA↔genetics, etc.
+
+3. Simple keyword fallback — if nothing else works
+   Small curated map of common terms
+"""
+
+import re
+import requests
+import json
+from typing import Tuple, List, Set
+
+
+# ── HyDE prompt ────────────────────────────────────────────────────────────
+HYDE_PROMPT_TEMPLATE = """Write a short, dense, factual paragraph (3-5 sentences) that would directly answer the following question.
+Write it as if it's an excerpt from a technical document or textbook.
+Do NOT say "This paragraph answers..." — just write the content directly.
+
+Question: {query}
+
+Paragraph:"""
+
+
+class HyDEExpander:
+    """
+    Query expander with three fallback levels:
+      1. HyDE via Ollama (best)
+      2. WordNet + SentenceTransformers automatic expansion
+      3. Simple keyword map
+    """
+
+    def __init__(
+        self,
+        model: str = "llama3.2",
+        ollama_url: str = "http://localhost:11434",
+        documents: list = None,
+        embedder=None,
+    ):
+        """
+        Initialize expander.
+
+        Args:
+            model:      Ollama model name
+            ollama_url: Ollama server URL
+            documents:  Your loaded documents (used to build vocab for ST expansion)
+            embedder:   Embedder instance (SentenceTransformers) for vocab similarity
+        """
+        self.model = model
+        self.ollama_url = ollama_url
+        self.documents = documents or []
+        self.embedder = embedder
+
+        # Check Ollama
+        self.ollama_available = self._check_ollama()
+
+        # Setup WordNet
+        self.wordnet_available = self._setup_wordnet()
+
+        # Build document vocabulary for SentenceTransformers expansion
+        self.doc_vocab = []
+        self.doc_vocab_embeddings = None
+        if self.embedder and self.documents:
+            self._build_doc_vocab()
+
+    # ── Ollama ──────────────────────────────────────────────────────────────
+
+    def _check_ollama(self) -> bool:
+        """Check if Ollama is running and model is available."""
+        try:
+            response = requests.get(f"{self.ollama_url}/api/tags", timeout=3)
+            if response.status_code == 200:
+                models = response.json().get("models", [])
+                available = [m.get("name", "").split(":")[0] for m in models]
+                if self.model.split(":")[0] in available:
+                    return True
+                for fallback in ["mistral", "llama3", "phi3", "gemma"]:
+                    if fallback in available:
+                        self.model = fallback
+                        return True
+                if available:
+                    self.model = available[0]
+                    return True
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            pass
+        return False
+
+    # ── WordNet ─────────────────────────────────────────────────────────────
+
+    def _setup_wordnet(self) -> bool:
+        """
+        Initialize NLTK WordNet.
+        Downloads required data if not already present.
+        WordNet has 155,000 English words with synonyms, antonyms, related terms.
+        """
+        try:
+            import nltk
+            from nltk.corpus import wordnet
+
+            # Try using wordnet — if not downloaded yet, download it
+            try:
+                wordnet.synsets("test")
+            except LookupError:
+                print("[Expander] Downloading WordNet (one time, ~10MB)...")
+                nltk.download("wordnet", quiet=True)
+                nltk.download("omw-1.4", quiet=True)
+
+            self._wordnet = wordnet
+            return True
+
+        except ImportError:
+            print("[Expander] NLTK not installed — WordNet expansion disabled")
+            print("  Run: pip install nltk")
+            return False
+
+    def _get_wordnet_synonyms(self, query: str) -> List[str]:
+        """
+        Get synonyms for each word in the query using WordNet.
+
+        For each word:
+        - Finds all synsets (meanings)
+        - Extracts all lemma names (synonyms)
+        - Returns unique list excluding the original word
+
+        Example:
+          "intelligence" → ["understanding", "mind", "intellect", "noesis"]
+          "artificial"   → ["unreal", "contrived", "hokey", "stilted"]
+        """
+        if not self.wordnet_available:
+            return []
+
+        synonyms: Set[str] = set()
+        words = re.findall(r'\b[a-zA-Z]{3,}\b', query.lower())
+
+        # Words to skip — too generic to expand usefully
+        stopwords = {
+            "the", "and", "for", "are", "but", "not", "you", "all",
+            "can", "her", "was", "one", "our", "out", "day", "get",
+            "has", "him", "his", "how", "its", "may", "new", "now",
+            "old", "see", "two", "way", "who", "boy", "did", "does",
+            "let", "put", "say", "she", "too", "use", "what", "with",
+        }
+
+        for word in words:
+            if word in stopwords or len(word) < 3:
+                continue
+
+            try:
+                for syn in self._wordnet.synsets(word):
+                    for lemma in syn.lemmas():
+                        term = lemma.name().replace("_", " ").lower()
+                        # Only add if meaningfully different from original
+                        if term != word and len(term) > 2:
+                            synonyms.add(term)
+            except Exception:
+                continue
+
+        return list(synonyms)
+
+    # ── SentenceTransformers Vocab Similarity ───────────────────────────────
+
+    def _build_doc_vocab(self):
+        """
+        Extract meaningful words from your documents and encode them.
+
+        This creates a vocabulary of terms that actually appear in your
+        documents — so similarity search finds relevant terms for YOUR data.
+        """
+        try:
+            import numpy as np
+
+            print("[Expander] Building document vocabulary for synonym expansion...")
+
+            # Extract unique meaningful words from all documents
+            vocab_set: Set[str] = set()
+            for doc in self.documents[:500]:  # Use first 500 docs for speed
+                # Get title words
+                title_words = re.findall(r'\b[a-zA-Z]{4,}\b', doc.get("title", "").lower())
+                vocab_set.update(title_words)
+
+                # Get content words (first 300 chars only for speed)
+                content_words = re.findall(r'\b[a-zA-Z]{4,}\b', doc.get("content", "")[:300].lower())
+                vocab_set.update(content_words)
+
+            # Filter: remove very common English words
+            common_words = {
+                "that", "this", "with", "from", "they", "been", "have",
+                "were", "said", "each", "which", "their", "time", "will",
+                "about", "would", "there", "could", "other", "after",
+                "more", "also", "into", "than", "then", "some", "these",
+                "when", "make", "like", "most", "over", "such", "even",
+                "between", "through", "during", "before", "under", "while",
+            }
+            vocab_list = [w for w in vocab_set if w not in common_words and len(w) >= 4]
+
+            # Limit vocab size for memory efficiency
+            self.doc_vocab = vocab_list[:3000]
+
+            # Encode all vocab words into embeddings
+            if self.doc_vocab:
+                self.doc_vocab_embeddings = self.embedder.encode(self.doc_vocab)
+                print(f"[Expander] Vocab built: {len(self.doc_vocab)} terms encoded ✓")
+
+        except Exception as e:
+            print(f"[Expander] Vocab build failed: {e}")
+            self.doc_vocab = []
+            self.doc_vocab_embeddings = None
+
+    def _get_st_synonyms(self, query: str, topn: int = 8) -> List[str]:
+        """
+        Find terms from your document vocabulary that are semantically
+        similar to the query using SentenceTransformers cosine similarity.
+
+        This finds synonyms that ACTUALLY APPEAR in your documents —
+        much more relevant than generic WordNet synonyms.
+
+        Example for your Wikipedia dataset:
+          "AI" → ["intelligence", "computing", "algorithm", "automated", ...]
+          "DNA" → ["genetics", "genome", "chromosomes", "heredity", ...]
+        """
+        if (
+            self.embedder is None
+            or self.doc_vocab_embeddings is None
+            or not self.doc_vocab
+        ):
+            return []
+
+        try:
+            import numpy as np
+
+            # Encode the query
+            query_emb = self.embedder.encode([query])[0]  # shape: (384,)
+
+            # Compute cosine similarity with all vocab words
+            # Both are already L2-normalized from the embedder
+            similarities = self.doc_vocab_embeddings @ query_emb  # shape: (vocab_size,)
+
+            # Get top-n most similar
+            top_indices = np.argsort(similarities)[::-1][:topn]
+
+            # Filter by minimum similarity threshold
+            results = []
+            for idx in top_indices:
+                score = float(similarities[idx])
+                if score > 0.4:  # Only include meaningfully similar terms
+                    term = self.doc_vocab[idx]
+                    if term.lower() not in query.lower():  # Don't add what's already there
+                        results.append(term)
+
+            return results
+
+        except Exception as e:
+            return []
+
+    # ── Abbreviation Expansion ──────────────────────────────────────────────
+
+    def _expand_abbreviations(self, query: str) -> List[str]:
+        """
+        Handle common abbreviations that WordNet doesn't know about.
+        This is a small focused map — just abbreviations, not general synonyms.
+        General synonyms are handled by WordNet and SentenceTransformers.
+        """
+        abbrev_map = {
+            # Tech abbreviations
+            "ai":    ["artificial intelligence", "machine learning"],
+            "ml":    ["machine learning", "artificial intelligence"],
+            "nlp":   ["natural language processing", "computational linguistics"],
+            "cv":    ["computer vision", "image recognition"],
+            "dl":    ["deep learning", "neural network"],
+            "rl":    ["reinforcement learning"],
+            "llm":   ["large language model", "language model"],
+            "rag":   ["retrieval augmented generation"],
+            "fl":    ["federated learning", "distributed learning"],
+            "he":    ["homomorphic encryption"],
+            "api":   ["application programming interface", "programming interface"],
+            "sql":   ["structured query language", "database query"],
+            "gpu":   ["graphics processing unit", "graphics card"],
+            "cpu":   ["central processing unit", "processor"],
+            "os":    ["operating system"],
+            "iot":   ["internet of things", "connected devices"],
+            # Science abbreviations
+            "dna":   ["deoxyribonucleic acid", "genetics", "genome"],
+            "rna":   ["ribonucleic acid", "messenger rna"],
+            "covid": ["coronavirus", "sars-cov-2", "pandemic"],
+            "hiv":   ["human immunodeficiency virus", "aids"],
+            # Geography abbreviations
+            "usa":   ["united states", "america", "united states of america"],
+            "uk":    ["united kingdom", "britain", "england"],
+            "eu":    ["european union", "europe"],
+            "un":    ["united nations"],
+            "ussr":  ["soviet union", "russia"],
+            # Other
+            "ww2":   ["world war 2", "world war ii", "second world war"],
+            "ww1":   ["world war 1", "world war i", "first world war"],
+            "gdp":   ["gross domestic product", "economic output"],
+        }
+
+        expansions = []
+        words = query.lower().split()
+        for word in words:
+            clean = re.sub(r'[^a-z0-9]', '', word)
+            if clean in abbrev_map:
+                expansions.extend(abbrev_map[clean])
+
+        return expansions
+
+    # ── Main Expand Method ──────────────────────────────────────────────────
+
+    def expand(self, query: str) -> Tuple[str, str]:
+        """
+        Expand query using best available method.
+
+        Priority:
+        1. HyDE via Ollama (generates hypothetical document)
+        2. WordNet + SentenceTransformers automatic expansion
+        3. Simple keyword fallback
+
+        Returns:
+            (expanded_query_text, method_description)
+        """
+        if self.ollama_available:
+            result = self._hyde_with_ollama(query)
+            if result:
+                return result, f"HyDE (Ollama/{self.model})"
+
+        # WordNet + SentenceTransformers expansion
+        return self._automatic_expansion(query), "Auto-Expansion (WordNet + SentenceTransformers)"
+
+    def _hyde_with_ollama(self, query: str) -> str:
+        """Generate hypothetical answer document using Ollama."""
+        prompt = HYDE_PROMPT_TEMPLATE.format(query=query)
+        try:
+            response = requests.post(
+                f"{self.ollama_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": {
+                        "temperature": 0.3,
+                        "num_predict": 200,
+                        "top_p": 0.9,
+                    },
+                },
+                timeout=30,
+            )
+            if response.status_code == 200:
+                hypothetical_doc = response.json().get("response", "").strip()
+                if hypothetical_doc:
+                    return f"{query}\n\n{hypothetical_doc}"
+            self.ollama_available = False
+            return ""
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            self.ollama_available = False
+            return ""
+
+    def _automatic_expansion(self, query: str) -> str:
+        """
+        Combine all automatic expansion sources:
+        1. Abbreviation map (handles AI, DNA, UK, etc.)
+        2. WordNet synonyms (handles full English vocabulary)
+        3. SentenceTransformers vocab similarity (handles your specific documents)
+
+        Deduplicates and limits total expansion to keep embedding focused.
+        """
+        all_terms = [query]  # Always start with original query
+
+        # 1. Abbreviation expansions
+        abbrev_expansions = self._expand_abbreviations(query)
+        all_terms.extend(abbrev_expansions)
+
+        # 2. WordNet synonyms
+        wordnet_synonyms = self._get_wordnet_synonyms(query)
+        # Limit to top 10 to avoid bloating the query
+        all_terms.extend(wordnet_synonyms[:10])
+
+        # 3. SentenceTransformers vocab similarity
+        st_synonyms = self._get_st_synonyms(query, topn=8)
+        all_terms.extend(st_synonyms)
+
+        # Deduplicate while preserving order
+        seen = set()
+        unique_terms = []
+        for term in all_terms:
+            term_clean = term.lower().strip()
+            if term_clean and term_clean not in seen:
+                seen.add(term_clean)
+                unique_terms.append(term)
+
+        # Build expanded query
+        # Format: original query + expansion terms
+        expanded = " ".join(unique_terms)
+        return expanded
+
+    def set_documents_and_embedder(self, documents: list, embedder):
+        """
+        Update documents and embedder after initialization.
+        Called from main.py after both are loaded.
+        """
+        self.documents = documents
+        self.embedder = embedder
+        if documents and embedder:
+            self._build_doc_vocab()
